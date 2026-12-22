@@ -1,0 +1,15 @@
+[package]
+name = "norgb"
+version = "0.1.0"
+edition = "2021"
+description = "Makes every RGB device OpenRGB can see go dark, once, then exits. No service, no tray icon, no background process."
+license = "MIT"
+keywords = ["openrgb", "rgb", "blackout", "gpu"]
+categories = ["command-line-utilities"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
