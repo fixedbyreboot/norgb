@@ -37,14 +37,16 @@ hardware, so nothing needs to keep running afterwards.
 
 ## Requirements
 
-- Windows 10 or 11 (Linux: not planned — see [below](#linux))
+- Windows 10 or 11 (Linux: not planned, see [below](#linux))
 - [OpenRGB](https://openrgb.org/) 1.x installed (norgb drives it; it does
   not replace it)
 
 ## Linux
 
-Not planned — Linux users never needed it. The same result is a one-shot
-systemd service:
+Not planned. Linux doesn't need a dedicated tool for this; running something
+at login just depends on which init system you're on:
+
+**systemd:**
 
 ```sh
 # /etc/systemd/system/rgb-off.service
@@ -64,6 +66,11 @@ WantedBy=multi-user.target
 ```sh
 sudo systemctl enable --now rgb-off.service
 ```
+
+**OpenRC, runit, and other init systems:** run the same one-liner,
+`openrgb -m off`, from your login script, window manager autostart file,
+or a service file written for your init system. That's the whole trick:
+apply it once at login and let it go.
 
 See [Turning off RGB automatically on Linux](https://www.marginalia.nu/misc/turn-off-rgb/)
 for a write-up of this approach.
