@@ -37,9 +37,36 @@ hardware, so nothing needs to keep running afterwards.
 
 ## Requirements
 
-- Windows 10 or 11
+- Windows 10 or 11 (Linux: not planned — see [below](#linux))
 - [OpenRGB](https://openrgb.org/) 1.x installed (norgb drives it; it does
   not replace it)
+
+## Linux
+
+Not planned — Linux users never needed it. The same result is a one-shot
+systemd service:
+
+```sh
+# /etc/systemd/system/rgb-off.service
+[Unit]
+Description=Turn off all RGB devices via OpenRGB
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/openrgb -m off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl enable --now rgb-off.service
+```
+
+See [Turning off RGB automatically on Linux](https://www.marginalia.nu/misc/turn-off-rgb/)
+for a write-up of this approach.
 
 ## Usage
 
