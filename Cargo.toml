@@ -1,6 +1,6 @@
 [package]
 name = "norgb"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.70"
 description = "Makes every RGB device OpenRGB can see go dark, once, then exits. No service, no tray icon, no background process."
