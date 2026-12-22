@@ -51,14 +51,22 @@ hardware, so nothing needs to keep running afterwards.
 | `norgb --uninstall` | Remove the login registration |
 | `norgb --status` | Show registration state and detected OpenRGB path |
 | `norgb --openrgb <PATH>` | Use a specific OpenRGB.exe |
+| `norgb --port <NUMBER>` | Use a specific OpenRGB SDK server port (default 6742) |
 | `norgb -v` | Verbose output |
 
 `--install` writes one value under `HKCU\...\CurrentVersion\Run` — no admin
 rights, visible in Task Manager's Startup apps, removable with `--uninstall`.
 
+If you changed the SDK server port inside OpenRGB's own settings, pass
+`--port <NUMBER>` to `--install` (norgb remembers it) — otherwise the
+temporary OpenRGB instance norgb launches will listen on the port you chose,
+while norgb would be looking in the wrong place.
+
 Runs at login are completely silent and invisible. If anything goes wrong it
-is logged to `%LOCALAPPDATA%\norgb\norgb.log` and norgb quietly retries
-for up to 30 seconds (hardware detection can be slow right after boot).
+is logged to `%LOCALAPPDATA%\norgb\norgb.log` and norgb quietly retries for
+up to about 30 seconds (hardware detection can be slow right after boot —
+norgb waits for the device list to settle before acting, and re-checks it
+afterwards so devices that appeared late are still darkened).
 
 ## How devices are turned off
 
@@ -93,6 +101,13 @@ cargo clippy    # lint
 - norgb only ever terminates an OpenRGB instance **it launched itself**. If
   you are running OpenRGB yourself, it connects to your instance, does its
   job, and leaves it alone.
+- RGB can come back when the machine wakes from sleep or hibernation; norgb
+  currently re-darkens only at login. If your hardware does this, a
+  Task Scheduler trigger on resume running `norgb run` is a workable
+  companion (or poke the maintainer — it could be an `--install` option).
+- Scripting note: interactive commands (`--list`, `--install`, ...) show a
+  message box when there is no console. Set `NORGB_NO_DIALOG=1` to get plain
+  output/log-only behavior instead, so automation can never block on a dialog.
 - If RGB RAM or some onboard controllers don't show up, that is OpenRGB's
   driver situation (PawnIO/admin rights on Windows), not norgb's — the same
   devices are missing in OpenRGB itself.

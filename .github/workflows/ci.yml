@@ -11,11 +11,13 @@ env:
   CARGO_TERM_COLOR: always
 
 permissions:
-  contents: write # the release job attaches binaries to GitHub Releases
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -37,25 +39,39 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Checksum
+        run: (Get-FileHash target\release\norgb.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii norgb.exe.sha256
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: norgb
-          path: target/release/norgb.exe
+          name: norgb-${{ github.ref_name }}
+          path: |
+            target/release/norgb.exe
+            norgb.exe.sha256
+            LICENSE
+            README.md
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download built binary
         uses: actions/download-artifact@v4
         with:
-          name: norgb
+          name: norgb-${{ github.ref_name }}
           path: .
 
       - name: Attach binary to release
-        run: gh release create "$GITHUB_REF_NAME" norgb.exe --title "norgb $GITHUB_REF_NAME" --generate-notes
+        # Recreating a tag re-runs this job; fall back to uploading onto the
+        # existing release if one is already attached.
+        run: |
+          gh release create "$GITHUB_REF_NAME" norgb.exe norgb.exe.sha256 LICENSE README.md \
+            --title "norgb $GITHUB_REF_NAME" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" norgb.exe norgb.exe.sha256 LICENSE README.md --clobber
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

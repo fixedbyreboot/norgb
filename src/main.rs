@@ -1,13 +1,12 @@
 //! norgb — makes every RGB device OpenRGB can see go dark, once, then exits.
 //!
-//! Makes every RGB device OpenRGB can see go dark, once, then exits. No
-//! service, no tray icon, no background process. Designed to be registered
+//! No service, no tray icon, no background process. Designed to be registered
 //! once with `--install` so it runs at every login.
 //!
 //! Module map:
 //! - `protocol`: OpenRGB SDK wire format, device parsing, blackout planning
 //! - `client`: blocking TCP client for the OpenRGB SDK server
-//! - `win`: hand-rolled Win32 (console attach, message boxes)
+//! - `win`: hand-rolled Win32 (console attach, registry reads, message boxes)
 //! - `log`: file + console logging
 
 #![windows_subsystem = "windows"]
@@ -28,9 +27,13 @@ use protocol::Controller;
 
 /// Registry value that runs norgb at login.
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "norgb";
-/// Where norgb remembers the resolved OpenRGB path.
+/// Where norgb remembers its configuration.
 const APP_KEY: &str = r"HKCU\Software\norgb";
+const APP_SUBKEY: &str = r"Software\norgb";
+const OPENRGB_PATH_VALUE: &str = "OpenRGBPath";
+const OPENRGB_PORT_VALUE: &str = "OpenRGBPort";
 /// Launch child processes without inheriting/creating a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -53,9 +56,14 @@ COMMANDS
 
 OPTIONS
     --openrgb <PATH>   Path to OpenRGB.exe (default: auto-detected)
+    --port <NUMBER>    OpenRGB SDK server port (default: 6742)
     -v, --verbose      More detail on the console and in the log
     -V, --version      Print the version
     -h, --help         This text
+
+ENVIRONMENT
+    NORGB_NO_DIALOG=1  Never show message boxes; scripts can set this so
+                       interactive commands never block waiting for a click
 
 HOW IT WORKS
     norgb briefly launches OpenRGB's SDK server (\"OpenRGB.exe --server\"),
@@ -65,6 +73,8 @@ HOW IT WORKS
 
     RGB comes back after a shutdown because the GPU firmware re-initialises
     its LEDs on every power cycle; norgb simply re-darkens them at login.
+    Some systems also relight RGB when waking from sleep or hibernation;
+    norgb currently re-darkens only at login.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +92,7 @@ struct Options {
     command: Invocation,
     verbose: bool,
     openrgb: Option<PathBuf>,
+    port: Option<u16>,
 }
 
 fn main() {
@@ -96,7 +107,7 @@ fn main() {
 
     // Interactive commands (and verbose runs) talk to the terminal they were
     // started from; a plain `run` — the login case — stays completely silent.
-    let interactive = !matches!(opts.command, Invocation::Run);
+    let interactive = opts.verbose || !matches!(opts.command, Invocation::Run);
     let _attached = log::init(opts.verbose, interactive);
 
     let code = match opts.command {
@@ -108,11 +119,11 @@ fn main() {
             show(&format!("norgb {}", env!("CARGO_PKG_VERSION")));
             0
         }
-        Invocation::Run => cmd_run(opts.openrgb.as_deref()),
-        Invocation::List => cmd_list(opts.openrgb.as_deref()),
-        Invocation::Install => cmd_install(opts.openrgb.as_deref()),
+        Invocation::Run => cmd_run(opts.openrgb.as_deref(), opts.port),
+        Invocation::List => cmd_list(opts.openrgb.as_deref(), opts.port),
+        Invocation::Install => cmd_install(opts.openrgb.as_deref(), opts.port),
         Invocation::Uninstall => cmd_uninstall(),
-        Invocation::Status => cmd_status(opts.openrgb.as_deref()),
+        Invocation::Status => cmd_status(opts.openrgb.as_deref(), opts.port),
     };
     std::process::exit(code);
 }
@@ -126,14 +137,15 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         command: Invocation::Run,
         verbose: false,
         openrgb: None,
+        port: None,
     };
     let mut command_flag: Option<&str> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "run" | "--run" | "--list" | "--install" | "--uninstall" | "--status" | "-h"
-            | "--help" | "-V" | "--version" => {
+            "run" | "--run" | "--list" | "--install" | "--uninstall" | "--status" | "-V"
+            | "--version" => {
                 let flag = args[i].as_str();
                 if let Some(first) = command_flag {
                     return Err(format!(
@@ -146,22 +158,47 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "--install" => Invocation::Install,
                     "--uninstall" => Invocation::Uninstall,
                     "--status" => Invocation::Status,
-                    "-h" | "--help" => Invocation::Help,
                     "-V" | "--version" => Invocation::Version,
                     _ => Invocation::Run,
                 };
             }
             "--openrgb" => {
                 i += 1;
+                match args.get(i) {
+                    Some(value) if !value.starts_with('-') => {
+                        opts.openrgb = Some(PathBuf::from(value));
+                    }
+                    Some(value) => {
+                        return Err(format!(
+                            "--openrgb needs a path argument, got flag \"{value}\" (see --help)"
+                        ));
+                    }
+                    None => return Err("--openrgb needs a path argument (see --help)".into()),
+                }
+            }
+            "--port" => {
+                i += 1;
                 let Some(value) = args.get(i) else {
-                    return Err("--openrgb needs a path argument (see --help)".into());
+                    return Err("--port needs a port number (see --help)".into());
                 };
-                opts.openrgb = Some(PathBuf::from(value));
+                match value.parse::<u16>() {
+                    Ok(port) if port > 0 => opts.port = Some(port),
+                    _ => {
+                        return Err(format!(
+                            "--port needs a number between 1 and 65535, got \"{value}\""
+                        ));
+                    }
+                }
             }
             "-v" | "--verbose" => opts.verbose = true,
             other => return Err(format!("unknown argument \"{other}\" (see --help)")),
         }
         i += 1;
+    }
+
+    // Help always wins, regardless of position or other commands.
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        opts.command = Invocation::Help;
     }
     Ok(opts)
 }
@@ -170,22 +207,25 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 // Commands
 // ---------------------------------------------------------------------------
 
-fn cmd_run(openrgb: Option<&Path>) -> i32 {
+fn cmd_run(openrgb: Option<&Path>, port: Option<u16>) -> i32 {
     let Some(path) = resolve_openrgb(openrgb) else {
         log::error(
             "OpenRGB.exe not found — install OpenRGB, or point me at it with --openrgb <path>",
         );
         return 1;
     };
-    log::debug(&format!("using OpenRGB: {}", path.display()));
+    let port = resolve_port(port);
+    log::debug(&format!(
+        "using OpenRGB: {} (SDK port {port})",
+        path.display()
+    ));
 
-    let mut devices = 0usize;
-    // (controller index, mode index) for every mode-based blackout, so we can
-    // verify afterwards that the server really switched modes.
-    let mut applied_modes: Vec<(u32, usize)> = Vec::new();
+    let result = with_session(&path, port, &mut |client, proto, controllers| {
+        let mut devices = 0usize;
+        // (controller index, mode index) for every mode-based blackout, so we
+        // can verify afterwards that the server really switched modes.
+        let mut applied_modes: Vec<(u32, usize)> = Vec::new();
 
-    let result = with_session(&path, &mut |client, proto, controllers| {
-        applied_modes.clear();
         for c in controllers {
             let plan = protocol::plan(c);
             log::info(&format!("{}: {}", c.name, plan.describe(c)));
@@ -210,30 +250,35 @@ fn cmd_run(openrgb: Option<&Path>) -> i32 {
                 .enumerate(proto)
                 .map_err(|err| format!("verification read failed: {err}"))?;
             for (controller_idx, expected_mode) in &applied_modes {
-                if let Some(c) = fresh.iter().find(|c| c.index == *controller_idx) {
-                    if c.active_mode != *expected_mode as i32 {
-                        return Err(format!(
-                            "\"{}\" did not switch to its off mode (active mode is still #{})",
+                match fresh.iter().find(|c| c.index == *controller_idx) {
+                    Some(c) => {
+                        if c.active_mode != *expected_mode as i32 {
+                            return Err(format!(
+                                "\"{}\" did not switch to its off mode (active mode is still #{})",
+                                c.name, c.active_mode
+                            ));
+                        }
+                        log::debug(&format!(
+                            "verified: \"{}\" is now in mode #{}",
                             c.name, c.active_mode
                         ));
                     }
-                    log::debug(&format!(
-                        "verified: \"{}\" is now in mode #{}",
-                        c.name, c.active_mode
-                    ));
+                    None => log::warn(&format!(
+                        "controller #{controller_idx} vanished before verification"
+                    )),
                 }
             }
         }
-        Ok(())
+        Ok(devices)
     });
 
     match result {
-        Ok(()) => {
-            if devices == 0 {
-                log::info("OpenRGB reports no RGB controllers; nothing to do");
-            } else {
-                log::info(&format!("blackout complete - {devices} device(s) dark"));
-            }
+        Ok(0) => {
+            log::info("OpenRGB reports no RGB controllers; nothing to do");
+            0
+        }
+        Ok(devices) => {
+            log::info(&format!("blackout complete - {devices} device(s) dark"));
             0
         }
         Err(err) => {
@@ -243,14 +288,16 @@ fn cmd_run(openrgb: Option<&Path>) -> i32 {
     }
 }
 
-fn cmd_list(openrgb: Option<&Path>) -> i32 {
+fn cmd_list(openrgb: Option<&Path>, port: Option<u16>) -> i32 {
     let Some(path) = resolve_openrgb(openrgb) else {
         notify_error("OpenRGB.exe not found.\n\nInstall OpenRGB, or point norgb at it with:\n    norgb --openrgb \"C:\\path\\to\\OpenRGB.exe\" --list");
         return 1;
     };
+    let port = resolve_port(port);
 
     let mut rows: Vec<String> = Vec::new();
-    let result = with_session(&path, &mut |_client, _proto, controllers| {
+    let result = with_session(&path, port, &mut |_client, _proto, controllers| {
+        rows.clear();
         for c in controllers {
             log::debug(&format!(
                 "controller {} \"{}\" at {} (active mode {})",
@@ -291,7 +338,7 @@ fn cmd_list(openrgb: Option<&Path>) -> i32 {
     }
 }
 
-fn cmd_install(openrgb: Option<&Path>) -> i32 {
+fn cmd_install(openrgb: Option<&Path>, port: Option<u16>) -> i32 {
     let Ok(self_exe) = std::env::current_exe() else {
         notify_error("could not determine norgb's own path");
         return 1;
@@ -303,6 +350,7 @@ fn cmd_install(openrgb: Option<&Path>) -> i32 {
         );
         return 1;
     };
+    let sdk_port = resolve_port(port);
 
     // Launch ourselves with `run` at every login.
     let run_data = format!("\"{}\" run", self_exe.display());
@@ -324,7 +372,7 @@ fn cmd_install(openrgb: Option<&Path>) -> i32 {
         "add",
         APP_KEY,
         "/v",
-        "OpenRGBPath",
+        OPENRGB_PATH_VALUE,
         "/t",
         "REG_SZ",
         "/d",
@@ -334,11 +382,27 @@ fn cmd_install(openrgb: Option<&Path>) -> i32 {
         notify_error(&format!("could not remember the OpenRGB path: {err}"));
         return 1;
     }
+    let port_str = sdk_port.to_string();
+    if let Err(err) = reg(&[
+        "add",
+        APP_KEY,
+        "/v",
+        OPENRGB_PORT_VALUE,
+        "/t",
+        "REG_SZ",
+        "/d",
+        &port_str,
+        "/f",
+    ]) {
+        notify_error(&format!("could not remember the SDK port: {err}"));
+        return 1;
+    }
 
     notify(&format!(
-        "norgb is registered to run at login.\n\n  norgb:  {}\n  OpenRGB:  {}\n  log:      {}\n\nUndo any time with: norgb --uninstall",
+        "norgb is registered to run at login.\n\n  norgb:    {}\n  OpenRGB:  {}\n  SDK port: {}\n  log:      {}\n\nUndo any time with: norgb --uninstall",
         self_exe.display(),
         openrgb_path.display(),
+        sdk_port,
         log_file_display()
     ));
     0
@@ -347,21 +411,19 @@ fn cmd_install(openrgb: Option<&Path>) -> i32 {
 fn cmd_uninstall() -> i32 {
     let mut removed = false;
 
-    match reg(&["delete", RUN_KEY, "/v", RUN_VALUE_NAME, "/f"]) {
-        Ok(_) => removed = true,
-        Err(err) if is_missing_error(&err) => {}
-        Err(err) => {
+    // Probe before deleting so localized "not found" error text never has to
+    // be parsed.
+    if win::query_hkcu_string(RUN_SUBKEY, RUN_VALUE_NAME).is_some() {
+        if let Err(err) = reg(&["delete", RUN_KEY, "/v", RUN_VALUE_NAME, "/f"]) {
             notify_error(&format!("could not remove the login registration: {err}"));
             return 1;
         }
+        removed = true;
     }
-    match reg(&["delete", APP_KEY, "/f"]) {
-        Ok(_) => {}
-        Err(err) if is_missing_error(&err) => {}
-        Err(err) => {
-            notify_error(&format!("could not remove norgb's settings key: {err}"));
-            return 1;
-        }
+    if win::query_hkcu_string(APP_SUBKEY, OPENRGB_PATH_VALUE).is_some()
+        || win::query_hkcu_string(APP_SUBKEY, OPENRGB_PORT_VALUE).is_some()
+    {
+        let _ = reg(&["delete", APP_KEY, "/f"]);
     }
 
     if removed {
@@ -372,20 +434,21 @@ fn cmd_uninstall() -> i32 {
     0
 }
 
-fn cmd_status(openrgb: Option<&Path>) -> i32 {
-    let registered = reg(&["query", RUN_KEY, "/v", RUN_VALUE_NAME]).is_ok();
+fn cmd_status(openrgb: Option<&Path>, port: Option<u16>) -> i32 {
+    let registered = win::query_hkcu_string(RUN_SUBKEY, RUN_VALUE_NAME).is_some();
     let openrgb_state = match resolve_openrgb(openrgb) {
         Some(p) => p.display().to_string(),
         None => "not found".to_string(),
     };
     show(&format!(
-        "registered:  {}\nopenrgb:     {}\nlog:         {}",
+        "registered:  {}\nopenrgb:     {}\nsdk port:    {}\nlog:         {}",
         if registered {
             "yes — runs at every login"
         } else {
             "no — run norgb --install to register"
         },
         openrgb_state,
+        resolve_port(port),
         log_file_display(),
     ));
     0
@@ -402,10 +465,11 @@ type SessionWork<'a, T> =
 /// Run `work` against an OpenRGB SDK server, retrying until it succeeds or the
 /// overall deadline passes. Hardware detection right after boot can be slow,
 /// which is exactly when norgb runs, hence the patience.
-fn with_session<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, String> {
+fn with_session<T>(openrgb: &Path, port: u16, work: SessionWork<'_, T>) -> Result<T, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let addr = client::server_addr(port);
     loop {
-        match single_attempt(openrgb, work) {
+        match single_attempt(openrgb, addr, deadline, work) {
             Ok(value) => return Ok(value),
             Err(err) => {
                 log::warn(&format!("attempt failed: {err}"));
@@ -421,30 +485,31 @@ fn with_session<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, String
 /// One connect + enumerate + act cycle. If norgb launched a temporary
 /// OpenRGB instance for this attempt, it is always closed again afterwards —
 /// the LED state lives in the hardware, not in the process.
-fn single_attempt<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, String> {
+fn single_attempt<T>(
+    openrgb: &Path,
+    addr: std::net::SocketAddr,
+    deadline: Instant,
+    work: SessionWork<'_, T>,
+) -> Result<T, String> {
     let mut spawned: Option<std::process::Child> = None;
 
     let result: Result<T, String> = 'attempt: {
-        let stream = match TcpStream::connect_timeout(
-            &client::SERVER_ADDR,
-            Duration::from_millis(1500),
-        ) {
+        let stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
             Ok(existing) => {
                 log::debug("connected to an already-running OpenRGB SDK server");
                 existing
             }
             Err(_) => {
-                let child = match spawn_openrgb(openrgb) {
+                let child = match spawn_openrgb(openrgb, addr.port()) {
                     Ok(child) => child,
                     Err(err) => break 'attempt Err(err),
                 };
                 spawned = Some(child);
+                // Wait for the SDK port, but never past the session deadline.
+                let give_up_at = deadline.min(Instant::now() + Duration::from_secs(20));
                 let started = Instant::now();
                 loop {
-                    match TcpStream::connect_timeout(
-                        &client::SERVER_ADDR,
-                        Duration::from_millis(800),
-                    ) {
+                    match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
                         Ok(stream) => {
                             log::debug(&format!(
                                 "temporary OpenRGB instance ready in {:.1}s",
@@ -453,11 +518,8 @@ fn single_attempt<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, Stri
                             break stream;
                         }
                         Err(_) => {
-                            if started.elapsed() > Duration::from_secs(20) {
-                                break 'attempt Err(
-                                    "the temporary OpenRGB instance never opened its SDK server"
-                                        .into(),
-                                );
+                            if Instant::now() >= give_up_at {
+                                break 'attempt Err("the temporary OpenRGB instance never opened its SDK server (is a custom SDK port configured? try --port)".into());
                             }
                             if let Some(child) = spawned.as_mut() {
                                 if child.try_wait().map(|code| code.is_some()).unwrap_or(false) {
@@ -478,16 +540,43 @@ fn single_attempt<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, Stri
         };
         log::debug(&format!("negotiated OpenRGB SDK protocol v{proto}"));
 
+        // OpenRGB listens before device detection finishes, so wait for the
+        // controller count to settle before trusting it.
+        let count = match client::settle_count(&mut cl, Duration::from_secs(10)) {
+            Ok(count) => count,
+            Err(err) => break 'attempt Err(format!("waiting for device detection failed: {err}")),
+        };
+        log::debug(&format!(
+            "device detection settled at {count} controller(s)"
+        ));
+
         let controllers = match cl.enumerate(proto) {
             Ok(controllers) => controllers,
             Err(err) => break 'attempt Err(format!("device enumeration failed: {err}")),
         };
-        log::debug(&format!(
-            "OpenRGB reports {} controller(s)",
-            controllers.len()
-        ));
 
-        work(&mut cl, proto, &controllers)
+        let mut value = work(&mut cl, proto, &controllers)?;
+
+        // Late arrivals: if the device list grew (or shrank) while we were
+        // working, re-run over the fresh list — the operations are idempotent.
+        // The completed round-trip below also guarantees the server processed
+        // every packet we sent before we close the socket.
+        for _ in 0..2 {
+            let count_now = cl
+                .round_trip_count()
+                .map_err(|err| format!("post-action read failed: {err}"))?;
+            if count_now == controllers.len() as u32 {
+                break;
+            }
+            log::warn(&format!(
+                "device list changed (now {count_now} controller(s)); re-running"
+            ));
+            let fresh = cl
+                .enumerate(proto)
+                .map_err(|err| format!("re-enumeration failed: {err}"))?;
+            value = work(&mut cl, proto, &fresh)?;
+        }
+        Ok(value)
     };
 
     // Close our own temporary instance; never touch one the user started.
@@ -499,38 +588,62 @@ fn single_attempt<T>(openrgb: &Path, work: SessionWork<'_, T>) -> Result<T, Stri
             let _ = child.wait();
             log::debug("temporary OpenRGB instance closed");
         }
+        // If the port is still open afterwards, an OpenRGB we did not spawn is
+        // serving it (for example a shim-launched copy that survived its
+        // parent). Harmless, but worth saying in the log.
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+            log::warn(&format!(
+                "an OpenRGB SDK server is still listening on port {}; it was not started by norgb",
+                addr.port()
+            ));
+        }
     }
 
     result
 }
 
-fn spawn_openrgb(openrgb: &Path) -> Result<std::process::Child, String> {
+fn spawn_openrgb(openrgb: &Path, port: u16) -> Result<std::process::Child, String> {
     log::debug("no SDK server running; launching a temporary OpenRGB instance");
     Command::new(openrgb)
         .arg("--server")
+        .arg("--server-port")
+        .arg(port.to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| format!("failed to launch OpenRGB ({}): {err}", openrgb.display()))
 }
 
 // ---------------------------------------------------------------------------
-// OpenRGB path resolution
+// OpenRGB path / port resolution
 // ---------------------------------------------------------------------------
+
+/// Turn a possibly relative path into an absolute one. Login-time runs have
+/// `C:\Windows\system32` as their working directory, so a relative path
+/// remembered at install time would silently break.
+fn absolutize(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(p))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
 
 /// Resolve the OpenRGB.exe path: explicit argument, remembered path, standard
 /// install locations, then PATH.
 fn resolve_openrgb(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        if p.exists() {
-            return Some(p.to_path_buf());
+        let absolute = absolutize(p);
+        if absolute.is_file() {
+            return Some(absolute);
         }
-        log::error(&format!("OpenRGB not found at {}", p.display()));
+        log::error(&format!("OpenRGB not found at {}", absolute.display()));
         return None;
     }
 
-    if let Some(saved) = reg_query_value(APP_KEY, "OpenRGBPath") {
+    if let Some(saved) = win::query_hkcu_string(APP_SUBKEY, OPENRGB_PATH_VALUE) {
         let p = PathBuf::from(saved);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
@@ -545,7 +658,7 @@ fn resolve_openrgb(explicit: Option<&Path>) -> Option<PathBuf> {
         candidates.push(PathBuf::from(local).join(r"Programs\OpenRGB\OpenRGB.exe"));
     }
     for c in candidates {
-        if c.exists() {
+        if c.is_file() {
             return Some(c);
         }
     }
@@ -553,7 +666,7 @@ fn resolve_openrgb(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("OpenRGB.exe");
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -562,12 +675,35 @@ fn resolve_openrgb(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Resolve the OpenRGB SDK server port: explicit argument, remembered value,
+/// then the well-known default.
+fn resolve_port(explicit: Option<u16>) -> u16 {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Some(saved) = win::query_hkcu_string(APP_SUBKEY, OPENRGB_PORT_VALUE) {
+        if let Ok(p) = saved.trim().parse::<u16>() {
+            if p > 0 {
+                return p;
+            }
+        }
+    }
+    client::DEFAULT_PORT
+}
+
 // ---------------------------------------------------------------------------
-// Registry helpers (HKCU only, via reg.exe — no admin rights needed)
+// Registry writes (HKCU only, via reg.exe — no admin rights needed)
 // ---------------------------------------------------------------------------
 
+/// Absolute path to reg.exe so a planted look-alike on PATH can never win.
+fn reg_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\reg.exe"))
+        .unwrap_or_else(|| PathBuf::from("reg"))
+}
+
 fn reg(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("reg")
+    let out = Command::new(reg_exe())
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -579,43 +715,39 @@ fn reg(args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn reg_query_value(key: &str, value: &str) -> Option<String> {
-    let out = reg(&["query", key, "/v", value]).ok()?;
-    for line in out.lines() {
-        if let Some(idx) = line.find("REG_SZ") {
-            let v = line[idx + "REG_SZ".len()..].trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// reg.exe reports missing keys/values as errors; callers treat those as "not
-/// there", which is fine for deletes and queries.
-fn is_missing_error(err: &str) -> bool {
-    err.to_lowercase().contains("unable to find")
-}
-
 // ---------------------------------------------------------------------------
 // Small utilities
 // ---------------------------------------------------------------------------
 
+/// Scripts and scheduled tasks cannot click message boxes; setting this
+/// environment variable makes interactive output fall back to the log file.
+fn dialogs_enabled() -> bool {
+    std::env::var_os("NORGB_NO_DIALOG").is_none()
+}
+
 /// Print to the console if one is attached, otherwise show a dialog.
 fn notify(text: &str) {
     if log::console_attached() {
-        println!("{text}");
-    } else {
+        let _ = writeln!(std::io::stdout(), "{text}");
+    } else if dialogs_enabled() {
         win::message_box_info(text);
+    } else {
+        // Nowhere interactive to show it; keep it in the log file instead.
+        log::warn(&format!(
+            "message suppressed (no console, dialogs disabled): {text}"
+        ));
     }
 }
 
 fn notify_error(text: &str) {
     if log::console_attached() {
-        println!("{text}");
-    } else {
+        let _ = writeln!(std::io::stdout(), "{text}");
+    } else if dialogs_enabled() {
         win::message_box_error(text);
+    } else {
+        log::error(&format!(
+            "error suppressed (no console, dialogs disabled): {text}"
+        ));
     }
 }
 
@@ -627,9 +759,9 @@ fn show(text: &str) {
 /// Used before logging is initialised (argument parse errors).
 fn bare_error(text: &str) {
     if win::attach_parent_console() {
+        let _ = writeln!(std::io::stdout(), "norgb: {text}");
         let _ = std::io::stdout().flush();
-        println!("norgb: {text}");
-    } else {
+    } else if dialogs_enabled() {
         win::message_box_error(text);
     }
 }
@@ -644,11 +776,16 @@ fn truncate(s: &str, max_chars: usize) -> String {
 }
 
 fn log_file_display() -> String {
-    match std::env::var_os("LOCALAPPDATA") {
-        Some(local) => PathBuf::from(local)
-            .join(r"norgb\norgb.log")
-            .display()
-            .to_string(),
-        None => "unavailable".to_string(),
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return "unavailable".to_string();
+    };
+    let path = PathBuf::from(local)
+        .join(r"norgb\norgb.log")
+        .display()
+        .to_string();
+    if log::file_available() {
+        path
+    } else {
+        format!("{path} (unavailable this run)")
     }
 }

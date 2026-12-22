@@ -77,10 +77,14 @@ fn open_log_file() -> Option<File> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("norgb");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join("norgb.log");
-    // Keep the log from growing forever; it only ever holds recent runs.
+    // Rotate (not delete) so recent history survives; if the file happens to
+    // be locked by a viewer, keep appending rather than losing logging.
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > MAX_LOG_SIZE {
-            std::fs::remove_file(&path).ok()?;
+            let backup = dir.join("norgb.old.log");
+            if std::fs::rename(&path, backup).is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
     OpenOptions::new()
@@ -88,6 +92,15 @@ fn open_log_file() -> Option<File> {
         .append(true)
         .open(&path)
         .ok()
+}
+
+/// Whether the log file could be opened for this run.
+pub fn file_available() -> bool {
+    LOGGER
+        .get()
+        .and_then(|l| l.file.lock().ok())
+        .map(|f| f.is_some())
+        .unwrap_or(false)
 }
 
 /// UTC timestamp, `YYYY-MM-DD HH:MM:SSZ`, computed without any dependencies.

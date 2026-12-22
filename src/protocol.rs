@@ -81,7 +81,12 @@ pub fn put_i32(buf: &mut Vec<u8>, x: i32) {
 
 /// Length-prefixed string, length includes the NUL terminator.
 pub fn put_str(buf: &mut Vec<u8>, s: &str) {
-    put_u16(buf, s.len() as u16 + 1);
+    let byte_len = s.len() + 1;
+    debug_assert!(
+        byte_len <= u16::MAX as usize,
+        "string too long for the protocol's 16-bit length prefix"
+    );
+    put_u16(buf, u16::try_from(byte_len).unwrap_or(u16::MAX));
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
 }
@@ -147,7 +152,7 @@ pub fn encode_mode(mode: &Mode, proto: u32) -> Vec<u8> {
     }
     put_u32(&mut b, mode.direction);
     put_u32(&mut b, mode.color_mode);
-    put_u16(&mut b, mode.colors.len() as u16);
+    put_u16(&mut b, u16::try_from(mode.colors.len()).unwrap_or(u16::MAX));
     for _ in &mode.colors {
         put_u32(&mut b, 0); // black
     }
