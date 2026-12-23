@@ -132,6 +132,13 @@ cargo clippy    # lint
 
 ## Notes
 
+- Already comfortable with a startup shortcut? Putting
+  `OpenRGB.exe --mode off` into `shell:startup` also gets you a dark setup
+  (OpenRGB applies the mode and exits by itself). norgb adds per-device
+  fallbacks for hardware without an off mode, retries when login-time
+  detection is slow, verification that every device actually went dark, and
+  a log file for when it didn't. OpenRGB's CLI also exits with code 0 even
+  when the requested mode doesn't exist, so there is no way to tell.
 - norgb only ever terminates an OpenRGB instance **it launched itself**. If
   you are running OpenRGB yourself, it connects to your instance, does its
   job, and leaves it alone.
